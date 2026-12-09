@@ -22,16 +22,23 @@ import org.apache.nifi.components.BacklogReportingException;
 import org.apache.nifi.components.ConfigVerificationResult;
 import org.apache.nifi.components.state.Scope;
 import org.apache.nifi.distributed.cache.client.DistributedMapCacheClient;
+import org.apache.nifi.flowfile.FlowFile;
 import org.apache.nifi.migration.ProxyServiceMigration;
 import org.apache.nifi.processor.ProcessContext;
 import org.apache.nifi.processor.VerifiableProcessor;
+import org.apache.nifi.processor.exception.FlowFileAccessException;
+import org.apache.nifi.processor.util.list.ListedEntity;
 import org.apache.nifi.processor.util.list.ListedEntityTracker;
 import org.apache.nifi.processors.aws.AbstractAwsProcessor;
 import org.apache.nifi.processors.aws.ObsoleteAbstractAwsProcessorProperties;
 import org.apache.nifi.processors.aws.region.RegionUtil;
 import org.apache.nifi.processors.aws.testutil.AuthUtils;
 import org.apache.nifi.reporting.InitializationException;
+import org.apache.nifi.serialization.RecordSetWriter;
+import org.apache.nifi.serialization.RecordSetWriterFactory;
+import org.apache.nifi.serialization.WriteResult;
 import org.apache.nifi.serialization.record.MockRecordWriter;
+import org.apache.nifi.serialization.record.Record;
 import org.apache.nifi.state.MockStateManager;
 import org.apache.nifi.util.MockFlowFile;
 import org.apache.nifi.util.PropertyMigrationResult;
@@ -1112,6 +1119,178 @@ public class TestListS3 {
         assertNull(requests.get(1).marker());
 
         runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 2);
+    }
+
+    @Test
+    public void testTrackingEntitiesListsAllPages() throws Exception {
+        enableEntityTracking();
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(buildSizedListObjectsResponse(List.of("key-0001", "key-0002", "key-0003"), true))
+                .thenReturn(buildSizedListObjectsResponse(List.of("key-0004", "key-0005"), false));
+
+        runner.run();
+
+        final List<ListObjectsRequest> requests = captureListObjectsRequests(2);
+        assertNull(requests.get(0).marker());
+        assertEquals("key-0003", requests.get(1).marker());
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 5);
+
+        @SuppressWarnings("unchecked")
+        final ArgumentCaptor<Map<String, ListedEntity>> persistedEntities = ArgumentCaptor.forClass(Map.class);
+        verify(mockCache).put(eq("ListedEntities::" + listS3.getIdentifier()), persistedEntities.capture(), any(), any());
+        assertEquals(Set.of("key-0001_null", "key-0002_null", "key-0003_null", "key-0004_null", "key-0005_null"), persistedEntities.getValue().keySet());
+    }
+
+    @Test
+    public void testTrackingEntitiesListsObjectsAgainWhenWritingListingFails() throws Exception {
+        enableEntityTracking();
+        final MockRecordWriter failingRecordWriter = new MockRecordWriter(null, false, 1);
+        runner.addControllerService("failing-record-writer", failingRecordWriter);
+        runner.enableControllerService(failingRecordWriter);
+        final MockRecordWriter recordWriter = new MockRecordWriter(null, false);
+        runner.addControllerService("record-writer", recordWriter);
+        runner.enableControllerService(recordWriter);
+        runner.setProperty(ListS3.RECORD_WRITER, "failing-record-writer");
+
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(buildSizedListObjectsResponse(List.of("key-0001", "key-0002"), false));
+
+        // Writing the second record fails, so the listing FlowFile is rolled back and neither object is emitted
+        assertThrows(AssertionError.class, () -> runner.run());
+        runner.assertTransferCount(ListS3.REL_SUCCESS, 0);
+        verify(mockCache, Mockito.never()).put(any(), any(), any(), any());
+
+        runner.setProperty(ListS3.RECORD_WRITER, "record-writer");
+        runner.run();
+
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 1);
+        runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS).getFirst().assertAttributeEquals("record.count", "2");
+    }
+
+    @Test
+    public void testTrackingEntitiesListsObjectsAgainWhenClosingFailedListingAlsoFails() throws Exception {
+        enableEntityTracking();
+        // A full content repository fails the second record and then fails closing the writer as well
+        final RecordSetWriter failingWriter = mock(RecordSetWriter.class);
+        when(failingWriter.write(any(Record.class)))
+                .thenReturn(WriteResult.EMPTY)
+                .thenThrow(new IOException("No space left on device"));
+        Mockito.doThrow(new FlowFileAccessException("Stream is closed")).when(failingWriter).close();
+        final RecordSetWriterFactory failingWriterFactory = mock(RecordSetWriterFactory.class);
+        when(failingWriterFactory.getIdentifier()).thenReturn("failing-record-writer");
+        when(failingWriterFactory.createWriter(any(), any(), any(), any(FlowFile.class))).thenReturn(failingWriter);
+        runner.addControllerService("failing-record-writer", failingWriterFactory);
+        runner.enableControllerService(failingWriterFactory);
+        final MockRecordWriter recordWriter = new MockRecordWriter(null, false);
+        runner.addControllerService("record-writer", recordWriter);
+        runner.enableControllerService(recordWriter);
+        runner.setProperty(ListS3.RECORD_WRITER, "failing-record-writer");
+
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(buildSizedListObjectsResponse(List.of("key-0001", "key-0002"), false));
+
+        assertThrows(AssertionError.class, () -> runner.run());
+        runner.assertTransferCount(ListS3.REL_SUCCESS, 0);
+        verify(mockCache, Mockito.never()).put(any(), any(), any(), any());
+
+        runner.setProperty(ListS3.RECORD_WRITER, "record-writer");
+        runner.run();
+
+        // key-0001 was written before the failure and must not be treated as already listed
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 1);
+        runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS).getFirst().assertAttributeEquals("record.count", "2");
+    }
+
+    @Test
+    public void testTrackingEntitiesListsObjectsAgainAfterError() throws Exception {
+        enableEntityTracking();
+        // Running out of heap while listing throws an Error, which is not an Exception
+        final RecordSetWriter failingWriter = mock(RecordSetWriter.class);
+        when(failingWriter.write(any(Record.class)))
+                .thenReturn(WriteResult.EMPTY)
+                .thenThrow(new OutOfMemoryError("Java heap space"));
+        final RecordSetWriterFactory failingWriterFactory = mock(RecordSetWriterFactory.class);
+        when(failingWriterFactory.getIdentifier()).thenReturn("failing-record-writer");
+        when(failingWriterFactory.createWriter(any(), any(), any(), any(FlowFile.class))).thenReturn(failingWriter);
+        runner.addControllerService("failing-record-writer", failingWriterFactory);
+        runner.enableControllerService(failingWriterFactory);
+        final MockRecordWriter recordWriter = new MockRecordWriter(null, false);
+        runner.addControllerService("record-writer", recordWriter);
+        runner.enableControllerService(recordWriter);
+        runner.setProperty(ListS3.RECORD_WRITER, "failing-record-writer");
+
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(buildSizedListObjectsResponse(List.of("key-0001", "key-0002"), false));
+
+        assertThrows(AssertionError.class, () -> runner.run());
+        runner.assertTransferCount(ListS3.REL_SUCCESS, 0);
+        verify(mockCache, Mockito.never()).put(any(), any(), any(), any());
+
+        runner.setProperty(ListS3.RECORD_WRITER, "record-writer");
+        runner.run();
+
+        // key-0001 was written before the Error and must not be treated as already listed
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 1);
+        runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS).getFirst().assertAttributeEquals("record.count", "2");
+    }
+
+    @Test
+    public void testTrackingEntitiesEmitsOnlyNewOrUpdatedObjectsOnLaterRuns() throws Exception {
+        enableEntityTracking();
+        final Instant firstModified = Instant.now().minus(10, ChronoUnit.MINUTES);
+        final S3Object unchanged = S3Object.builder().key("unchanged").lastModified(firstModified).size(10L).build();
+        final S3Object overwritten = S3Object.builder().key("overwritten").lastModified(firstModified).size(10L).build();
+
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(ListObjectsResponse.builder().contents(unchanged).isTruncated(true).build())
+                .thenReturn(ListObjectsResponse.builder().contents(overwritten).isTruncated(false).build());
+        runner.run(1, false, true);
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 2);
+        runner.clearTransferState();
+
+        // Second run: both tracked objects are unchanged, one new object appears on the second page
+        final S3Object added = S3Object.builder().key("added").lastModified(Instant.now()).size(10L).build();
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(ListObjectsResponse.builder().contents(unchanged).isTruncated(true).build())
+                .thenReturn(ListObjectsResponse.builder().contents(overwritten, added).isTruncated(false).build());
+        runner.run(1, false, false);
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 1);
+        runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS).getFirst().assertAttributeEquals("filename", "added");
+        runner.clearTransferState();
+
+        // Third run: one tracked object is overwritten in place with a newer timestamp and a different size
+        final S3Object overwrittenAgain = S3Object.builder().key("overwritten").lastModified(Instant.now()).size(20L).build();
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(ListObjectsResponse.builder().contents(unchanged).isTruncated(true).build())
+                .thenReturn(ListObjectsResponse.builder().contents(overwrittenAgain, added).isTruncated(false).build());
+        runner.run(1, true, false);
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 1);
+        runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS).getFirst().assertAttributeEquals("filename", "overwritten");
+    }
+
+    private void enableEntityTracking() throws InitializationException {
+        final String serviceId = "DistributedMapCacheClient";
+        when(mockCache.getIdentifier()).thenReturn(serviceId);
+        runner.addControllerService(serviceId, mockCache);
+        runner.enableControllerService(mockCache);
+
+        runner.setProperty(RegionUtil.REGION, "eu-west-1");
+        runner.setProperty(ListS3.BUCKET_WITHOUT_DEFAULT_VALUE, "test-bucket");
+        runner.setProperty(ListS3.LISTING_STRATEGY, ListS3.BY_ENTITIES);
+        runner.setProperty(ListS3.LIST_TYPE, "1");
+        runner.setProperty(ListS3.TRACKING_STATE_CACHE, serviceId);
+    }
+
+    private ListObjectsResponse buildSizedListObjectsResponse(final List<String> keys, final boolean isTruncated) {
+        final Instant lastModified = Instant.now();
+        final List<S3Object> objects = keys.stream()
+                .map(key -> S3Object.builder().key(key).lastModified(lastModified).size(10L).build())
+                .toList();
+
+        return ListObjectsResponse.builder()
+                .contents(objects)
+                .isTruncated(isTruncated)
+                .build();
     }
 
     private void setupV1PaginationMocks(final List<String> firstPageKeys, final String firstPageNextMarker,

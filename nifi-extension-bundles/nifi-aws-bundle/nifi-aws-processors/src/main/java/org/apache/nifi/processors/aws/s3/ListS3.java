@@ -782,21 +782,37 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
 
     private void listByTrackingEntities(ProcessContext context, ProcessSession session) {
         listedEntityTracker.trackEntities(context, session, justElectedPrimaryNode, Scope.CLUSTER, minTimestampToList -> {
-            S3BucketLister bucketLister = getS3BucketLister(context, getClient(context));
+            final S3BucketLister bucketLister = getS3BucketLister(context, getClient(context));
             final long currentTime = System.currentTimeMillis();
+            final ListedS3VersionSummaryTracker s3Tracker = (listedEntityTracker instanceof final ListedS3VersionSummaryTracker tracker) ? tracker : null;
+            final List<ListableEntityWrapper<ObjectVersion>> listedEntities = new ArrayList<>();
 
-            return bucketLister.listVersions()
-                .stream()
-                .filter(objectVersion -> objectVersion.lastModified().toEpochMilli() >= minTimestampToList
-                        && includeObjectInListing(objectVersion, currentTime))
-                .map(objectVersion -> new ListableEntityWrapper<>(
-                        objectVersion,
-                        ObjectVersion::key,
-                        ov -> ov.key() + "_" + ov.versionId(),
-                        ov -> ov.lastModified().toEpochMilli(),
-                        ObjectVersion::size
-                ))
-                .collect(Collectors.toList());
+            // S3 returns at most 1000 objects per request, so every page must be read. Stopping after the first page
+            // would re-list the same already-tracked objects on every run and never reach the rest of the bucket.
+            do {
+                for (final ObjectVersion objectVersion : bucketLister.listVersions()) {
+                    final long lastModified = objectVersion.lastModified().toEpochMilli();
+                    if (lastModified < minTimestampToList || !includeObjectInListing(objectVersion, currentTime)) {
+                        continue;
+                    }
+
+                    // Hold only new or changed objects, so memory does not grow with every object inside the tracking window
+                    if (s3Tracker != null && !s3Tracker.isNewOrUpdatedEntity(getEntityIdentifier(objectVersion), lastModified, objectVersion.size())) {
+                        continue;
+                    }
+
+                    listedEntities.add(new ListableEntityWrapper<>(
+                            objectVersion,
+                            ObjectVersion::key,
+                            this::getEntityIdentifier,
+                            ov -> ov.lastModified().toEpochMilli(),
+                            ObjectVersion::size
+                    ));
+                }
+                bucketLister.setNextMarker();
+            } while (bucketLister.isTruncated());
+
+            return listedEntities;
         }, null);
 
         justElectedPrimaryNode = false;
@@ -840,8 +856,8 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
                 continue;
             }
 
-            final String entityIdentifier = getBacklogEntityIdentifier(objectVersion);
-            if (s3Tracker.isBacklogEntity(entityIdentifier, lastModified, objectVersion.size())) {
+            final String entityIdentifier = getEntityIdentifier(objectVersion);
+            if (s3Tracker.isNewOrUpdatedEntity(entityIdentifier, lastModified, objectVersion.size())) {
                 backlogObjectCount++;
             }
         }
@@ -873,14 +889,14 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
     }
 
     /**
-     * Identifies a backlog candidate by S3 key and version ID. When Use Versions is enabled, {@code
+     * Identifies a tracked entity, or a backlog candidate, by S3 key and version ID. When Use Versions is enabled, {@code
      * objectVersion} comes from {@link S3VersionBucketLister}, which always populates a version ID: either
      * a real version ID for a versioned bucket, or the literal string {@code "null"} that S3 assigns to
      * objects in a bucket that has never had versioning enabled. When Use Versions is disabled, {@code
      * objectVersion} is synthesized from a plain object listing that carries no version information, so
      * the version ID is absent from the resulting identifier.
      */
-    private String getBacklogEntityIdentifier(final ObjectVersion objectVersion) {
+    private String getEntityIdentifier(final ObjectVersion objectVersion) {
         return objectVersion.key() + "_" + objectVersion.versionId();
     }
 
@@ -916,16 +932,16 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
         }
 
         /**
-         * Determines whether an object should be counted as backlog for the Tracking Entities strategy,
-         * applying the same rule the real listing path uses in {@link ListedEntityTracker}'s
-         * {@code trackEntities}: an object is unprocessed work when it has never been tracked, when its
-         * last-modified timestamp is newer than the tracked timestamp, or when its size differs from the
-         * tracked size. This catches an object that was already tracked but has since been overwritten in
-         * place with a new timestamp or size, which the running processor would re-list and re-emit. The
-         * timestamp and size come from the object listing that already enumerated the candidate, so no
-         * additional S3 request is made.
+         * Determines whether an object is new or updated for the Tracking Entities strategy, applying the same rule
+         * {@link ListedEntityTracker}'s {@code trackEntities} uses: an object is unprocessed work when it has never
+         * been tracked, when its last-modified timestamp is newer than the tracked timestamp, or when its size differs
+         * from the tracked size. This catches an object that was already tracked but has since been overwritten in
+         * place with a new timestamp or size, which the running processor would re-list and re-emit. The listing uses
+         * it to hold only new or updated objects while paging, and backlog reporting uses it to count them. The
+         * timestamp and size come from the object listing that already enumerated the candidate, so no additional S3
+         * request is made.
          */
-        boolean isBacklogEntity(final String entityIdentifier, final long lastModifiedTimestamp, final long size) {
+        boolean isNewOrUpdatedEntity(final String entityIdentifier, final long lastModifiedTimestamp, final long size) {
             if (alreadyListedEntities == null) {
                 return true;
             }
@@ -990,6 +1006,7 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
                     if (listCount >= batchSize && writer.isCheckpoint()) {
                         getLogger().info("Successfully listed {} new files from S3; routing to success", listCount);
                         session.commitAsync();
+                        listCount = 0;
                     }
 
                     final ListedEntity listedEntity = new ListedEntity(updatedEntity.getTimestamp(), updatedEntity.getSize());
@@ -998,10 +1015,32 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
 
                 writer.finishListing();
             } catch (final Exception e) {
-                getLogger().error("Failed to list contents of bucket", e);
-                writer.finishListingExceptionally(e);
-                session.rollback();
-                context.yield();
+                // Cleaning up can fail for the same reason, such as a full content repository: keep the original failure
+                try {
+                    writer.finishListingExceptionally(e);
+                } catch (final RuntimeException cleanupFailure) {
+                    e.addSuppressed(cleanupFailure);
+                }
+                // Throwing makes trackEntities discard the in-memory state, so entities written before the failure are not
+                // persisted as listed although their FlowFiles are rolled back
+                throw new ProcessException("Failed to list contents of bucket", e);
+            }
+        }
+
+        @Override
+        public void trackEntities(final ProcessContext context, final ProcessSession session, final boolean justElectedPrimaryNode, final Scope scope,
+                                  final Function<Long, Collection<ListableEntityWrapper<ObjectVersion>>> listEntities,
+                                  final Function<ListableEntityWrapper<ObjectVersion>, Map<String, String>> createAttributes) {
+            try {
+                super.trackEntities(context, session, justElectedPrimaryNode, scope, listEntities, createAttributes);
+            } catch (final RuntimeException | Error e) {
+                // The session was not committed: a failed commit is rethrown, while a failure after a successful commit, such as
+                // persisting to the cache, is only logged by the session. Entities may already be recorded as listed in memory
+                // without their FlowFiles, so discard that state and restore the last persisted state from the cache on the next
+                // run. Objects committed in earlier batches of this run may be listed again, but no object is skipped.
+                // Errors such as OutOfMemoryError while writing or committing a batch leave the same state behind.
+                alreadyListedEntities = null;
+                throw e;
             }
         }
     }
