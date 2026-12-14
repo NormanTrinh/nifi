@@ -39,10 +39,14 @@ import org.apache.nifi.components.ConfigVerificationResult;
 import org.apache.nifi.components.ConfigVerificationResult.Outcome;
 import org.apache.nifi.components.PropertyDescriptor;
 import org.apache.nifi.components.PropertyDescriptor.Builder;
+import org.apache.nifi.components.ValidationContext;
 import org.apache.nifi.components.ValidationResult;
 import org.apache.nifi.components.Validator;
 import org.apache.nifi.components.state.Scope;
 import org.apache.nifi.components.state.StateMap;
+import org.apache.nifi.distributed.cache.client.Deserializer;
+import org.apache.nifi.distributed.cache.client.DistributedMapCacheClient;
+import org.apache.nifi.distributed.cache.client.Serializer;
 import org.apache.nifi.expression.ExpressionLanguageScope;
 import org.apache.nifi.flowfile.FlowFile;
 import org.apache.nifi.flowfile.attributes.CoreAttributes;
@@ -87,12 +91,18 @@ import software.amazon.awssdk.services.s3.model.Tag;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -181,6 +191,27 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
         .fromPropertyDescriptor(ListedEntityTracker.TRACKING_TIME_WINDOW)
         .dependsOn(ListedEntityTracker.TRACKING_STATE_CACHE)
         .required(true)
+        .build();
+
+    public static final AllowableValue ENTITY_STATE_SINGLE_ENTRY = new AllowableValue("single-entry", "Single Cache Entry",
+        "All tracked entities are held in JVM heap memory and stored together in one cache entry, which is read when the Processor starts" +
+            " or becomes the Primary Node and is written after every listing. Memory use grows with the number of objects in the tracking window.");
+
+    public static final AllowableValue ENTITY_STATE_ENTRY_PER_OBJECT = new AllowableValue("entry-per-object", "Cache Entry per Object",
+        "Each listed object is stored in its own cache entry and looked up in the cache one page of the listing at a time, so JVM heap memory" +
+            " does not grow with the number of tracked objects. The listing is committed every 'Listing Batch Size' objects, also when a Record Writer" +
+            " is configured, and the objects of a batch are stored in the cache after the batch is committed. The cache must remove old entries by itself:" +
+            " configure the cache service with a time to live that is longer than the 'Entity Tracking Time Window', for example the TTL of the Redis" +
+            " Distributed Map Cache Client Service. Every run looks up every object in the tracking window, so the cache service should read many keys" +
+            " in one request. The first listing covers the tracking window only.");
+
+    public static final PropertyDescriptor ENTITY_TRACKING_STATE_STORAGE = new Builder()
+        .name("Entity Tracking State Storage")
+        .description("Specifies how the entities tracked by the 'Tracking Entities' strategy are stored in the cache.")
+        .required(true)
+        .allowableValues(ENTITY_STATE_SINGLE_ENTRY, ENTITY_STATE_ENTRY_PER_OBJECT)
+        .defaultValue(ENTITY_STATE_SINGLE_ENTRY)
+        .dependsOn(LISTING_STRATEGY, BY_ENTITIES)
         .build();
 
     public static final PropertyDescriptor DELIMITER = new Builder()
@@ -295,6 +326,7 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
         TRACKING_STATE_CACHE,
         TRACKING_TIME_WINDOW,
         INITIAL_LISTING_TARGET,
+        ENTITY_TRACKING_STATE_STORAGE,
         RECORD_WRITER,
         MIN_AGE,
         MAX_AGE,
@@ -321,10 +353,18 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
             REGION,
             CUSTOM_REGION,
             PREFIX,
-            LISTING_STRATEGY
+            LISTING_STRATEGY,
+            ENTITY_TRACKING_STATE_STORAGE
     );
 
     public static final String NULL_VERSION_ID = "null";
+
+    // used by Tracking Entities with a cache entry per object
+    private static final String PER_OBJECT_CACHE_KEY_PREFIX = "ListedEntity::";
+    private static final int PER_OBJECT_CACHE_KEY_HASH_BYTES = 16;
+    private static final int PER_OBJECT_BACKLOG_LOOKUP_SIZE = 1000;
+    private static final Serializer<String> UTF8_SERIALIZER = (value, output) -> output.write(value.getBytes(StandardCharsets.UTF_8));
+    private static final Deserializer<String> UTF8_DESERIALIZER = input -> input == null || input.length == 0 ? null : new String(input, StandardCharsets.UTF_8);
 
     public static final String CURRENT_TIMESTAMP = "currentTimestamp";
     public static final String CURRENT_KEY_PREFIX = "key-";
@@ -448,6 +488,27 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
     @Override
     protected List<PropertyDescriptor> getSupportedPropertyDescriptors() {
         return PROPERTY_DESCRIPTORS;
+    }
+
+    @Override
+    protected Collection<ValidationResult> customValidate(final ValidationContext validationContext) {
+        final List<ValidationResult> results = new ArrayList<>(super.customValidate(validationContext));
+        final boolean entryPerObject = BY_ENTITIES.getValue().equals(validationContext.getProperty(LISTING_STRATEGY).getValue())
+                && ENTITY_STATE_ENTRY_PER_OBJECT.getValue().equals(validationContext.getProperty(ENTITY_TRACKING_STATE_STORAGE).getValue());
+        if (entryPerObject && ListedEntityTracker.INITIAL_LISTING_TARGET_ALL.getValue().equals(validationContext.getProperty(INITIAL_LISTING_TARGET).getValue())) {
+            // Cache entries expire after the tracking window, so objects older than the window would be listed again on every run
+            results.add(new ValidationResult.Builder()
+                    .subject(INITIAL_LISTING_TARGET.getDisplayName())
+                    .valid(false)
+                    .explanation("'%s' requires '%s' to be '%s'".formatted(ENTITY_STATE_ENTRY_PER_OBJECT.getDisplayName(),
+                            INITIAL_LISTING_TARGET.getDisplayName(), ListedEntityTracker.INITIAL_LISTING_TARGET_WINDOW.getDisplayName()))
+                    .build());
+        }
+        return results;
+    }
+
+    private static boolean isEntryPerObjectStorage(final ProcessContext context) {
+        return ENTITY_STATE_ENTRY_PER_OBJECT.getValue().equals(context.getProperty(ENTITY_TRACKING_STATE_STORAGE).getValue());
     }
 
     @Override
@@ -576,6 +637,8 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
         try {
             if (BY_TIMESTAMPS.getValue().equals(listingStrategy)) {
                 backlog = getTimestampTrackingBacklog(context, backlogCandidates);
+            } else if (BY_ENTITIES.getValue().equals(listingStrategy) && isEntryPerObjectStorage(context)) {
+                backlog = getPerObjectTrackingBacklog(context, bucketName, currentTime, backlogCandidates);
             } else if (BY_ENTITIES.getValue().equals(listingStrategy)) {
                 backlog = getEntityTrackingBacklog(context, client, bucketName, currentTime, backlogCandidates);
             } else {
@@ -781,6 +844,11 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
     }
 
     private void listByTrackingEntities(ProcessContext context, ProcessSession session) {
+        if (isEntryPerObjectStorage(context)) {
+            listByTrackingEntitiesPerObject(context, session);
+            return;
+        }
+
         listedEntityTracker.trackEntities(context, session, justElectedPrimaryNode, Scope.CLUSTER, minTimestampToList -> {
             final S3BucketLister bucketLister = getS3BucketLister(context, getClient(context));
             final long currentTime = System.currentTimeMillis();
@@ -816,6 +884,183 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
         }, null);
 
         justElectedPrimaryNode = false;
+    }
+
+    /**
+     * Tracking Entities with a cache entry per object: the cache is the only state. Each page of the listing is looked up in
+     * the cache with one request, new or updated objects are written to the listing, and they are stored in the cache only after
+     * their batch is committed. A failure before the commit stores nothing, so the objects are listed again on the next run.
+     */
+    private void listByTrackingEntitiesPerObject(final ProcessContext context, final ProcessSession session) {
+        final DistributedMapCacheClient cache = context.getProperty(TRACKING_STATE_CACHE).asControllerService(DistributedMapCacheClient.class);
+        final long trackingWindowMillis = context.getProperty(TRACKING_TIME_WINDOW).evaluateAttributeExpressions().asTimePeriod(TimeUnit.MILLISECONDS);
+        final S3Client client = getClient(context);
+        final S3BucketLister bucketLister = getS3BucketLister(context, client);
+        final String region = getRegion(context).id();
+        final String bucket = context.getProperty(BUCKET_WITHOUT_DEFAULT_VALUE).evaluateAttributeExpressions().getValue();
+        final int batchSize = context.getProperty(BATCH_SIZE).asInteger();
+        final long startNanos = System.nanoTime();
+        final long currentTime = System.currentTimeMillis();
+        final long minTimestampToList = currentTime - trackingWindowMillis;
+
+        final S3ObjectWriter writer = createObjectWriter(context, session, region);
+        // Cache entries of the objects written to the current batch, stored once the batch is committed
+        final Map<String, String> batchEntries = new HashMap<>();
+        long totalListCount = 0;
+
+        try {
+            writer.beginListing();
+            do {
+                final Map<String, ObjectVersion> candidates = new LinkedHashMap<>();
+                for (final ObjectVersion objectVersion : bucketLister.listVersions()) {
+                    final long lastModified = objectVersion.lastModified().toEpochMilli();
+                    if (lastModified >= minTimestampToList && includeObjectInListing(objectVersion, currentTime)) {
+                        candidates.put(getPerObjectCacheKey(bucket, objectVersion), objectVersion);
+                    }
+                }
+                bucketLister.setNextMarker();
+
+                if (!candidates.isEmpty()) {
+                    final Map<String, String> trackedEntries = cache.subMap(candidates.keySet(), UTF8_SERIALIZER, UTF8_DESERIALIZER);
+                    for (final Map.Entry<String, ObjectVersion> candidate : candidates.entrySet()) {
+                        final ObjectVersion objectVersion = candidate.getValue();
+                        if (!isNewOrUpdatedObject(trackedEntries == null ? null : trackedEntries.get(candidate.getKey()), objectVersion)) {
+                            continue;
+                        }
+
+                        final Map<String, String> tagging = getTagging(context, client, bucket, objectVersion);
+                        final Map<String, String> userMetadata = getUserMetadata(context, client, bucket, objectVersion);
+                        writer.addToListing(objectVersion, tagging, userMetadata, region, bucket);
+                        batchEntries.put(candidate.getKey(), toPerObjectCacheValue(objectVersion));
+                    }
+                }
+
+                if (batchEntries.size() >= batchSize) {
+                    getLogger().info("Successfully listed {} new files from S3; routing to success", batchEntries.size());
+                    totalListCount += batchEntries.size();
+                    writer.finishListing();
+                    commitAndStoreListedObjects(session, cache, batchEntries);
+                    batchEntries.clear();
+                    writer.beginListing();
+                }
+            } while (bucketLister.isTruncated());
+
+            writer.finishListing();
+        } catch (final Exception e) {
+            // Cleaning up can fail for the same reason, such as a full content repository: keep the original failure
+            try {
+                writer.finishListingExceptionally(e);
+            } catch (final RuntimeException cleanupFailure) {
+                e.addSuppressed(cleanupFailure);
+            }
+            getLogger().error("Failed to list contents of bucket", e);
+            // The objects of the uncommitted batch are not in the cache, so the next run lists them again
+            session.rollback();
+            context.yield();
+            return;
+        }
+
+        totalListCount += batchEntries.size();
+        commitAndStoreListedObjects(session, cache, batchEntries);
+
+        final long listMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        getLogger().info("Successfully listed S3 bucket {} in {} millis", bucket, listMillis);
+
+        if (totalListCount == 0) {
+            getLogger().debug("No new objects in S3 bucket {} to list. Yielding.", bucket);
+            context.yield();
+        }
+    }
+
+    private void commitAndStoreListedObjects(final ProcessSession session, final DistributedMapCacheClient cache, final Map<String, String> listedEntries) {
+        final Map<String, String> committedEntries = new HashMap<>(listedEntries);
+        // Store the objects only after their FlowFiles are committed: if storing fails, they are listed again, but none is skipped
+        session.commitAsync(() -> {
+            if (committedEntries.isEmpty()) {
+                return;
+            }
+            try {
+                cache.putAll(committedEntries, UTF8_SERIALIZER, UTF8_SERIALIZER);
+            } catch (final IOException e) {
+                throw new ProcessException("Failed to store %d listed objects in the cache; they will be listed again".formatted(committedEntries.size()), e);
+            }
+        });
+    }
+
+    private S3ObjectWriter createObjectWriter(final ProcessContext context, final ProcessSession session, final String region) {
+        final RecordSetWriterFactory writerFactory = context.getProperty(RECORD_WRITER).asControllerService(RecordSetWriterFactory.class);
+        return writerFactory == null ? new AttributeObjectWriter(session) : new RecordObjectWriter(session, writerFactory, getLogger(), region);
+    }
+
+    /**
+     * The cache key holds a hash of the bucket and the entity identifier, so every key has the same short length however long the
+     * S3 key is. A 128-bit hash makes a collision, which would skip an object, practically impossible.
+     */
+    private String getPerObjectCacheKey(final String bucket, final ObjectVersion objectVersion) {
+        final MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (final NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 not supported", e);
+        }
+        final byte[] hash = digest.digest((bucket + "/" + getEntityIdentifier(objectVersion)).getBytes(StandardCharsets.UTF_8));
+        return PER_OBJECT_CACHE_KEY_PREFIX + getIdentifier() + "::"
+                + Base64.getUrlEncoder().withoutPadding().encodeToString(Arrays.copyOf(hash, PER_OBJECT_CACHE_KEY_HASH_BYTES));
+    }
+
+    private static String toPerObjectCacheValue(final ObjectVersion objectVersion) {
+        return objectVersion.lastModified().toEpochMilli() + ":" + objectVersion.size();
+    }
+
+    /**
+     * Applies the rule of {@link ListedEntityTracker}: an object is listed when it is not tracked, when it is newer than the tracked
+     * timestamp, or when its size differs from the tracked size. An entry that cannot be read is treated as not tracked.
+     */
+    private static boolean isNewOrUpdatedObject(final String trackedValue, final ObjectVersion objectVersion) {
+        if (trackedValue == null) {
+            return true;
+        }
+        try {
+            final int separator = trackedValue.indexOf(':');
+            final long trackedTimestamp = Long.parseLong(trackedValue.substring(0, separator));
+            final long trackedSize = Long.parseLong(trackedValue.substring(separator + 1));
+            return objectVersion.lastModified().toEpochMilli() > trackedTimestamp || objectVersion.size() != trackedSize;
+        } catch (final RuntimeException e) {
+            return true;
+        }
+    }
+
+    private Backlog getPerObjectTrackingBacklog(final ProcessContext context, final String bucketName, final long currentTime,
+                                                final List<ObjectVersion> backlogCandidates) throws IOException {
+        final DistributedMapCacheClient cache = context.getProperty(TRACKING_STATE_CACHE).asControllerService(DistributedMapCacheClient.class);
+        final long trackingWindowMilliseconds = context.getProperty(TRACKING_TIME_WINDOW).evaluateAttributeExpressions().asTimePeriod(TimeUnit.MILLISECONDS);
+        final long minimumTrackedTimestamp = currentTime - trackingWindowMilliseconds;
+
+        long backlogObjectCount = 0L;
+        final Map<String, ObjectVersion> lookup = new HashMap<>();
+        for (final ObjectVersion objectVersion : backlogCandidates) {
+            if (objectVersion.lastModified().toEpochMilli() < minimumTrackedTimestamp) {
+                continue;
+            }
+            lookup.put(getPerObjectCacheKey(bucketName, objectVersion), objectVersion);
+            if (lookup.size() >= PER_OBJECT_BACKLOG_LOOKUP_SIZE) {
+                backlogObjectCount += countNewOrUpdatedObjects(cache, lookup);
+                lookup.clear();
+            }
+        }
+        backlogObjectCount += countNewOrUpdatedObjects(cache, lookup);
+
+        return buildBacklog(backlogObjectCount, Precision.EXACT);
+    }
+
+    private static long countNewOrUpdatedObjects(final DistributedMapCacheClient cache, final Map<String, ObjectVersion> lookup) throws IOException {
+        if (lookup.isEmpty()) {
+            return 0L;
+        }
+        final Map<String, String> trackedEntries = cache.subMap(lookup.keySet(), UTF8_SERIALIZER, UTF8_DESERIALIZER);
+        return lookup.entrySet().stream()
+                .filter(entry -> isNewOrUpdatedObject(trackedEntries == null ? null : trackedEntries.get(entry.getKey()), entry.getValue()))
+                .count();
     }
 
     private Backlog getTimestampTrackingBacklog(final ProcessContext context, final List<ObjectVersion> backlogCandidates) throws IOException {

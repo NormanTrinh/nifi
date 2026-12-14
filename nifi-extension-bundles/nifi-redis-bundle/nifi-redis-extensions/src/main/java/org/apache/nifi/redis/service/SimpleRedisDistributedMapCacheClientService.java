@@ -30,15 +30,18 @@ import org.apache.nifi.migration.PropertyConfiguration;
 import org.apache.nifi.redis.RedisConnectionPool;
 import org.apache.nifi.redis.util.RedisAction;
 import org.apache.nifi.util.Tuple;
+import org.springframework.data.redis.connection.RedisClusterConnection;
 import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.SetCondition;
 import org.springframework.data.redis.core.types.Expiration;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.nifi.redis.util.RedisUtils.OLD_REDIS_CONNECTION_POOL_PROPERTY_NAME;
@@ -168,12 +171,52 @@ public class SimpleRedisDistributedMapCacheClientService extends AbstractControl
             }
 
             if (!values.isEmpty()) {
-                redisConnection.stringCommands().mSet(values);
-                if (ttl != -1L) {
+                if (ttl == -1L) {
+                    redisConnection.stringCommands().mSet(values);
+                } else if (redisConnection instanceof RedisClusterConnection) {
+                    // Redis Cluster connections do not support pipelining
+                    redisConnection.stringCommands().mSet(values);
                     values.keySet().forEach(k -> redisConnection.keyCommands().expire(k, ttl));
+                } else {
+                    // Send every value with its expiration in one pipeline: one round trip instead of one EXPIRE request per key,
+                    // and no key is left without its expiration if the connection fails in between
+                    redisConnection.openPipeline();
+                    try {
+                        values.forEach((k, v) -> redisConnection.stringCommands().set(k, v, SetCondition.upsert(), Expiration.seconds(ttl)));
+                    } finally {
+                        redisConnection.closePipeline();
+                    }
                 }
             }
             return null;
+        });
+    }
+
+    @Override
+    public <K, V> Map<K, V> subMap(final Set<K> keys, final Serializer<K> keySerializer, final Deserializer<V> valueDeserializer) throws IOException {
+        if (keys == null) {
+            return null;
+        }
+
+        final List<K> orderedKeys = new ArrayList<>(keys);
+        final Map<K, V> results = new HashMap<>(orderedKeys.size());
+        if (orderedKeys.isEmpty()) {
+            return results;
+        }
+
+        final byte[][] serializedKeys = new byte[orderedKeys.size()][];
+        for (int i = 0; i < orderedKeys.size(); i++) {
+            serializedKeys[i] = serialize(orderedKeys.get(i), keySerializer);
+        }
+
+        return withConnection(redisConnection -> {
+            // One MGET request instead of one GET request per key
+            final List<byte[]> values = redisConnection.stringCommands().mGet(serializedKeys);
+            for (int i = 0; i < orderedKeys.size(); i++) {
+                final byte[] value = values == null ? null : values.get(i);
+                results.put(orderedKeys.get(i), value == null ? null : valueDeserializer.deserialize(value));
+            }
+            return results;
         });
     }
 

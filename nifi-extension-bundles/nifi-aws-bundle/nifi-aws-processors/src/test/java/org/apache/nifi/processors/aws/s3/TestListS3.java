@@ -21,7 +21,10 @@ import org.apache.nifi.components.Backlog;
 import org.apache.nifi.components.BacklogReportingException;
 import org.apache.nifi.components.ConfigVerificationResult;
 import org.apache.nifi.components.state.Scope;
+import org.apache.nifi.controller.AbstractControllerService;
+import org.apache.nifi.distributed.cache.client.Deserializer;
 import org.apache.nifi.distributed.cache.client.DistributedMapCacheClient;
+import org.apache.nifi.distributed.cache.client.Serializer;
 import org.apache.nifi.flowfile.FlowFile;
 import org.apache.nifi.migration.ProxyServiceMigration;
 import org.apache.nifi.processor.ProcessContext;
@@ -62,7 +65,9 @@ import software.amazon.awssdk.services.s3.model.ObjectVersion;
 import software.amazon.awssdk.services.s3.model.RequestPayer;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Calendar;
@@ -72,6 +77,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -1268,6 +1275,168 @@ public class TestListS3 {
         runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS).getFirst().assertAttributeEquals("filename", "overwritten");
     }
 
+    @Test
+    public void testTrackingEntitiesPerObjectStoresEachObjectAndListsOnlyNewOrUpdatedObjects() throws Exception {
+        final InMemoryCacheClient cache = enablePerObjectEntityTracking();
+        final Instant firstModified = Instant.now().minus(10, ChronoUnit.MINUTES);
+        final List<S3Object> firstPage = List.of(sizedObject("key-0001", firstModified, 10L), sizedObject("key-0002", firstModified, 10L),
+                sizedObject("key-0003", firstModified, 10L));
+        final List<S3Object> secondPage = List.of(sizedObject("key-0004", firstModified, 10L), sizedObject("key-0005", firstModified, 10L));
+
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(ListObjectsResponse.builder().contents(firstPage).isTruncated(true).build())
+                .thenReturn(ListObjectsResponse.builder().contents(secondPage).isTruncated(false).build());
+        runner.run(1, false, true);
+
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 5);
+        assertEquals(5, cache.size());
+        // One cache lookup per page of the listing
+        assertEquals(2, cache.getSubMapCalls());
+        runner.clearTransferState();
+
+        // Second run: nothing changed
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(ListObjectsResponse.builder().contents(firstPage).isTruncated(true).build())
+                .thenReturn(ListObjectsResponse.builder().contents(secondPage).isTruncated(false).build());
+        runner.run(1, false, false);
+        runner.assertTransferCount(ListS3.REL_SUCCESS, 0);
+
+        // Third run: one object is overwritten in place with a newer timestamp and a different size
+        final S3Object overwritten = sizedObject("key-0005", Instant.now(), 20L);
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(ListObjectsResponse.builder().contents(firstPage).isTruncated(true).build())
+                .thenReturn(ListObjectsResponse.builder().contents(secondPage.getFirst(), overwritten).isTruncated(false).build());
+        runner.run(1, true, false);
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 1);
+        runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS).getFirst().assertAttributeEquals("filename", "key-0005");
+        assertEquals(5, cache.size());
+    }
+
+    @Test
+    public void testTrackingEntitiesPerObjectCommitsAndStoresEveryBatchWithRecordWriter() throws Exception {
+        final InMemoryCacheClient cache = enablePerObjectEntityTracking();
+        final MockRecordWriter recordWriter = new MockRecordWriter(null, false);
+        runner.addControllerService("record-writer", recordWriter);
+        runner.enableControllerService(recordWriter);
+        runner.setProperty(ListS3.RECORD_WRITER, "record-writer");
+        runner.setProperty(ListS3.BATCH_SIZE, "2");
+
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(buildSizedListObjectsResponse(List.of("key-0001", "key-0002", "key-0003"), true))
+                .thenReturn(buildSizedListObjectsResponse(List.of("key-0004", "key-0005"), false));
+        runner.run();
+
+        final List<MockFlowFile> flowFiles = runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS);
+        assertEquals(2, flowFiles.size());
+        flowFiles.get(0).assertAttributeEquals("record.count", "3");
+        flowFiles.get(1).assertAttributeEquals("record.count", "2");
+        assertEquals(2, cache.getPutAllCalls());
+        assertEquals(5, cache.size());
+    }
+
+    @Test
+    public void testTrackingEntitiesPerObjectListsObjectsAgainWhenWritingListingFails() throws Exception {
+        final InMemoryCacheClient cache = enablePerObjectEntityTracking();
+        final MockRecordWriter failingRecordWriter = new MockRecordWriter(null, false, 1);
+        runner.addControllerService("failing-record-writer", failingRecordWriter);
+        runner.enableControllerService(failingRecordWriter);
+        final MockRecordWriter recordWriter = new MockRecordWriter(null, false);
+        runner.addControllerService("record-writer", recordWriter);
+        runner.enableControllerService(recordWriter);
+        runner.setProperty(ListS3.RECORD_WRITER, "failing-record-writer");
+
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(buildSizedListObjectsResponse(List.of("key-0001", "key-0002"), false));
+
+        // Writing the second record fails, so the listing is rolled back and nothing is stored in the cache
+        runner.run();
+        runner.assertTransferCount(ListS3.REL_SUCCESS, 0);
+        assertEquals(0, cache.size());
+
+        runner.setProperty(ListS3.RECORD_WRITER, "record-writer");
+        runner.run();
+
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 1);
+        runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS).getFirst().assertAttributeEquals("record.count", "2");
+        assertEquals(2, cache.size());
+    }
+
+    @Test
+    public void testTrackingEntitiesPerObjectListsObjectsAgainAfterError() throws Exception {
+        final InMemoryCacheClient cache = enablePerObjectEntityTracking();
+        final RecordSetWriter failingWriter = mock(RecordSetWriter.class);
+        when(failingWriter.write(any(Record.class)))
+                .thenReturn(WriteResult.EMPTY)
+                .thenThrow(new OutOfMemoryError("Java heap space"));
+        final RecordSetWriterFactory failingWriterFactory = mock(RecordSetWriterFactory.class);
+        when(failingWriterFactory.getIdentifier()).thenReturn("failing-record-writer");
+        when(failingWriterFactory.createWriter(any(), any(), any(), any(FlowFile.class))).thenReturn(failingWriter);
+        runner.addControllerService("failing-record-writer", failingWriterFactory);
+        runner.enableControllerService(failingWriterFactory);
+        final MockRecordWriter recordWriter = new MockRecordWriter(null, false);
+        runner.addControllerService("record-writer", recordWriter);
+        runner.enableControllerService(recordWriter);
+        runner.setProperty(ListS3.RECORD_WRITER, "failing-record-writer");
+
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(buildSizedListObjectsResponse(List.of("key-0001", "key-0002"), false));
+
+        assertThrows(AssertionError.class, () -> runner.run());
+        runner.assertTransferCount(ListS3.REL_SUCCESS, 0);
+        assertEquals(0, cache.size());
+
+        runner.setProperty(ListS3.RECORD_WRITER, "record-writer");
+        runner.run();
+
+        // key-0001 was written before the Error and must not be treated as already listed
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 1);
+        runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS).getFirst().assertAttributeEquals("record.count", "2");
+    }
+
+    @Test
+    public void testTrackingEntitiesPerObjectSkipsObjectsOlderThanTrackingWindow() throws Exception {
+        final InMemoryCacheClient cache = enablePerObjectEntityTracking();
+        final S3Object old = sizedObject("old", Instant.now().minus(2, ChronoUnit.HOURS), 10L);
+        final S3Object recent = sizedObject("recent", Instant.now().minus(5, ChronoUnit.MINUTES), 10L);
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class)))
+                .thenReturn(ListObjectsResponse.builder().contents(old, recent).isTruncated(false).build());
+
+        runner.run();
+
+        runner.assertAllFlowFilesTransferred(ListS3.REL_SUCCESS, 1);
+        runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS).getFirst().assertAttributeEquals("filename", "recent");
+        assertEquals(1, cache.size());
+    }
+
+    @Test
+    public void testTrackingEntitiesPerObjectRequiresTrackingTimeWindowInitialListingTarget() throws Exception {
+        enablePerObjectEntityTracking();
+        runner.assertValid();
+
+        runner.setProperty(ListS3.INITIAL_LISTING_TARGET, ListedEntityTracker.INITIAL_LISTING_TARGET_ALL);
+        runner.assertNotValid();
+    }
+
+    private InMemoryCacheClient enablePerObjectEntityTracking() throws InitializationException {
+        final InMemoryCacheClient cache = new InMemoryCacheClient();
+        runner.addControllerService("in-memory-cache", cache);
+        runner.enableControllerService(cache);
+
+        runner.setProperty(RegionUtil.REGION, "eu-west-1");
+        runner.setProperty(ListS3.BUCKET_WITHOUT_DEFAULT_VALUE, "test-bucket");
+        runner.setProperty(ListS3.LISTING_STRATEGY, ListS3.BY_ENTITIES);
+        runner.setProperty(ListS3.LIST_TYPE, "1");
+        runner.setProperty(ListS3.TRACKING_STATE_CACHE, "in-memory-cache");
+        runner.setProperty(ListS3.TRACKING_TIME_WINDOW, "1 hour");
+        runner.setProperty(ListS3.INITIAL_LISTING_TARGET, ListedEntityTracker.INITIAL_LISTING_TARGET_WINDOW);
+        runner.setProperty(ListS3.ENTITY_TRACKING_STATE_STORAGE, ListS3.ENTITY_STATE_ENTRY_PER_OBJECT);
+        return cache;
+    }
+
+    private static S3Object sizedObject(final String key, final Instant lastModified, final long size) {
+        return S3Object.builder().key(key).lastModified(lastModified).size(size).build();
+    }
+
     private void enableEntityTracking() throws InitializationException {
         final String serviceId = "DistributedMapCacheClient";
         when(mockCache.getIdentifier()).thenReturn(serviceId);
@@ -1371,5 +1540,91 @@ public class TestListS3 {
         );
 
         assertEquals(expectedRemoved, propertyMigrationResult.getPropertiesRemoved());
+    }
+
+    /**
+     * Cache client that keeps entries in memory and counts the batch requests the per-object strategy makes.
+     */
+    private static class InMemoryCacheClient extends AbstractControllerService implements DistributedMapCacheClient {
+        private final Map<String, byte[]> entries = new ConcurrentHashMap<>();
+        private final AtomicInteger subMapCalls = new AtomicInteger();
+        private final AtomicInteger putAllCalls = new AtomicInteger();
+
+        int size() {
+            return entries.size();
+        }
+
+        int getSubMapCalls() {
+            return subMapCalls.get();
+        }
+
+        int getPutAllCalls() {
+            return putAllCalls.get();
+        }
+
+        private static <T> byte[] toBytes(final T value, final Serializer<T> serializer) throws IOException {
+            final ByteArrayOutputStream out = new ByteArrayOutputStream();
+            serializer.serialize(value, out);
+            return out.toByteArray();
+        }
+
+        private static <K> String toKey(final K key, final Serializer<K> serializer) throws IOException {
+            return new String(toBytes(key, serializer), StandardCharsets.UTF_8);
+        }
+
+        @Override
+        public <K, V> boolean putIfAbsent(final K key, final V value, final Serializer<K> keySerializer, final Serializer<V> valueSerializer) throws IOException {
+            return entries.putIfAbsent(toKey(key, keySerializer), toBytes(value, valueSerializer)) == null;
+        }
+
+        @Override
+        public <K, V> V getAndPutIfAbsent(final K key, final V value, final Serializer<K> keySerializer, final Serializer<V> valueSerializer,
+                                          final Deserializer<V> valueDeserializer) throws IOException {
+            final byte[] existing = entries.putIfAbsent(toKey(key, keySerializer), toBytes(value, valueSerializer));
+            return existing == null ? null : valueDeserializer.deserialize(existing);
+        }
+
+        @Override
+        public <K> boolean containsKey(final K key, final Serializer<K> keySerializer) throws IOException {
+            return entries.containsKey(toKey(key, keySerializer));
+        }
+
+        @Override
+        public <K, V> void put(final K key, final V value, final Serializer<K> keySerializer, final Serializer<V> valueSerializer) throws IOException {
+            entries.put(toKey(key, keySerializer), toBytes(value, valueSerializer));
+        }
+
+        @Override
+        public <K, V> void putAll(final Map<K, V> keysAndValues, final Serializer<K> keySerializer, final Serializer<V> valueSerializer) throws IOException {
+            putAllCalls.incrementAndGet();
+            for (final Map.Entry<K, V> entry : keysAndValues.entrySet()) {
+                put(entry.getKey(), entry.getValue(), keySerializer, valueSerializer);
+            }
+        }
+
+        @Override
+        public <K, V> V get(final K key, final Serializer<K> keySerializer, final Deserializer<V> valueDeserializer) throws IOException {
+            final byte[] value = entries.get(toKey(key, keySerializer));
+            return value == null ? null : valueDeserializer.deserialize(value);
+        }
+
+        @Override
+        public <K, V> Map<K, V> subMap(final Set<K> keys, final Serializer<K> keySerializer, final Deserializer<V> valueDeserializer) throws IOException {
+            subMapCalls.incrementAndGet();
+            final Map<K, V> results = new HashMap<>();
+            for (final K key : keys) {
+                results.put(key, get(key, keySerializer, valueDeserializer));
+            }
+            return results;
+        }
+
+        @Override
+        public <K> boolean remove(final K key, final Serializer<K> serializer) throws IOException {
+            return entries.remove(toKey(key, serializer)) != null;
+        }
+
+        @Override
+        public void close() {
+        }
     }
 }

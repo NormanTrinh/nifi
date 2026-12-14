@@ -39,7 +39,10 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -284,6 +287,38 @@ public class ITRedisDistributedMapCacheClientService {
             assertTrue(cacheClient.replace(new AtomicCacheEntry<>("replace", "v2", "v1".getBytes(StandardCharsets.UTF_8)),
                     STRING_SERIALIZER, STRING_SERIALIZER));
             assertEquals(-1L, connection.keyCommands().ttl("replace".getBytes(StandardCharsets.UTF_8)));
+        }
+    }
+
+    @Test
+    public void testSubMapReturnsStoredValuesAndNullForMissingKeys() throws IOException {
+        cacheClient.put("first", "v1", STRING_SERIALIZER, STRING_SERIALIZER);
+        cacheClient.put("third", "v3", STRING_SERIALIZER, STRING_SERIALIZER);
+
+        final Map<String, String> values = cacheClient.subMap(new LinkedHashSet<>(List.of("first", "second", "third")), STRING_SERIALIZER, STRING_DESERIALIZER);
+
+        assertEquals(3, values.size());
+        assertEquals("v1", values.get("first"));
+        assertTrue(values.containsKey("second"));
+        assertNull(values.get("second"));
+        assertEquals("v3", values.get("third"));
+    }
+
+    @Test
+    public void testPutAllStoresEveryValueWithExpiration() throws IOException {
+        final Map<String, String> values = new HashMap<>();
+        for (int i = 0; i < 100; i++) {
+            values.put("key-" + i, "value-" + i);
+        }
+
+        cacheClient.putAll(values, STRING_SERIALIZER, STRING_SERIALIZER);
+
+        assertEquals(values, cacheClient.subMap(values.keySet(), STRING_SERIALIZER, STRING_DESERIALIZER));
+        try (RedisConnection connection = redisConnectionPool.getConnection()) {
+            for (final String key : values.keySet()) {
+                final Long ttl = connection.keyCommands().ttl(key.getBytes(StandardCharsets.UTF_8));
+                assertTrue(ttl != null && ttl > 0 && ttl <= 60, "Expected an expiration of at most 60 seconds for " + key + " but was " + ttl);
+            }
         }
     }
 
