@@ -43,6 +43,7 @@ import org.apache.nifi.components.ValidationContext;
 import org.apache.nifi.components.ValidationResult;
 import org.apache.nifi.components.Validator;
 import org.apache.nifi.components.state.Scope;
+import org.apache.nifi.components.state.StateManager;
 import org.apache.nifi.components.state.StateMap;
 import org.apache.nifi.distributed.cache.client.Deserializer;
 import org.apache.nifi.distributed.cache.client.DistributedMapCacheClient;
@@ -94,7 +95,10 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.DateTimeException;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -110,6 +114,8 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.apache.nifi.processors.aws.region.RegionUtil.CUSTOM_REGION;
@@ -131,7 +137,8 @@ import static org.apache.nifi.processors.aws.s3.util.S3Util.sanitizeETag;
 @Stateful(scopes = Scope.CLUSTER, description = "After performing a listing of keys, the timestamp of the newest key is stored, "
         + "along with the keys that share that same timestamp. This allows the Processor to list only keys that have been added or modified after "
         + "this date the next time that the Processor is run. State is stored across the cluster so that this Processor can be run on Primary Node only and if a new Primary "
-        + "Node is selected, the new node can pick up where the previous node left off, without duplicating the data.")
+        + "Node is selected, the new node can pick up where the previous node left off, without duplicating the data. "
+        + "When 'Previous Days to Check' is used, the last previous day that was listed is stored.")
 @WritesAttributes({
         @WritesAttribute(attribute = "s3.bucket", description = "The name of the S3 bucket"),
         @WritesAttribute(attribute = "s3.region", description = "The region of the S3 bucket"),
@@ -211,6 +218,21 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
         .required(true)
         .allowableValues(ENTITY_STATE_SINGLE_ENTRY, ENTITY_STATE_ENTRY_PER_OBJECT)
         .defaultValue(ENTITY_STATE_SINGLE_ENTRY)
+        .dependsOn(LISTING_STRATEGY, BY_ENTITIES)
+        .build();
+
+    public static final PropertyDescriptor PREVIOUS_DAYS = new Builder()
+        .name("Previous Days to Check")
+        .description("The number of previous days whose objects are also listed, for objects that are stored under the date of an earlier day." +
+            " The 'Prefix' must contain one date in the format yyyyMMdd, for example logs/${now():format('yyyyMMdd')}/. Every run lists the Prefix," +
+            " and then the prefix of one previous day: yesterday in the first run, two days ago in the next run, and so on, starting again after the" +
+            " configured number of days. The next day is chosen when a run has finished, so a slow run delays a day but does not skip it, and a day" +
+            " that could not be listed is tried again in the next run. All days share the tracked entities, so an object is not listed again when the" +
+            " date changes. The 'Entity Tracking Time Window' applies to the last modification time of an object and not to the date in its prefix." +
+            " Set to 0 to list the Prefix only.")
+        .required(true)
+        .addValidator(StandardValidators.createLongValidator(0, 30, true))
+        .defaultValue("0")
         .dependsOn(LISTING_STRATEGY, BY_ENTITIES)
         .build();
 
@@ -327,6 +349,7 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
         TRACKING_TIME_WINDOW,
         INITIAL_LISTING_TARGET,
         ENTITY_TRACKING_STATE_STORAGE,
+        PREVIOUS_DAYS,
         RECORD_WRITER,
         MIN_AGE,
         MAX_AGE,
@@ -365,6 +388,10 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
     private static final int PER_OBJECT_BACKLOG_LOOKUP_SIZE = 1000;
     private static final Serializer<String> UTF8_SERIALIZER = (value, output) -> output.write(value.getBytes(StandardCharsets.UTF_8));
     private static final Deserializer<String> UTF8_DESERIALIZER = input -> input == null || input.length == 0 ? null : new String(input, StandardCharsets.UTF_8);
+
+    // used by Tracking Entities with previous days: a date yyyyMMdd that is not part of a longer number
+    private static final Pattern PREFIX_DATE_PATTERN = Pattern.compile("(?<!\\d)\\d{8}(?!\\d)");
+    static final String LAST_PREVIOUS_DAY = "lastPreviousDay";
 
     public static final String CURRENT_TIMESTAMP = "currentTimestamp";
     public static final String CURRENT_KEY_PREFIX = "key-";
@@ -409,7 +436,13 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
         final boolean isTrackingEntityStrategy = BY_ENTITIES.getValue().equals(listingStrategy);
 
         if (resetTracking || !isTrackingTimestampsStrategy) {
+            // Keep the position in the previous days, so that frequent restarts do not always begin with yesterday
+            final String lastPreviousDay = isTrackingEntityStrategy && !resetTracking
+                    ? context.getStateManager().getState(Scope.CLUSTER).get(LAST_PREVIOUS_DAY) : null;
             context.getStateManager().clear(Scope.CLUSTER);
+            if (lastPreviousDay != null) {
+                context.getStateManager().setState(Map.of(LAST_PREVIOUS_DAY, lastPreviousDay), Scope.CLUSTER);
+            }
             listing.set(ListingSnapshot.empty());
         }
 
@@ -504,7 +537,49 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
                             INITIAL_LISTING_TARGET.getDisplayName(), ListedEntityTracker.INITIAL_LISTING_TARGET_WINDOW.getDisplayName()))
                     .build());
         }
+
+        if (BY_ENTITIES.getValue().equals(validationContext.getProperty(LISTING_STRATEGY).getValue())
+                && validationContext.getProperty(PREVIOUS_DAYS).asInteger() > 0) {
+            final String prefix = validationContext.getProperty(PREFIX).evaluateAttributeExpressions().getValue();
+            try {
+                getPreviousDayPrefix(prefix, 1);
+            } catch (final IllegalArgumentException e) {
+                results.add(new ValidationResult.Builder()
+                        .subject(PREVIOUS_DAYS.getDisplayName())
+                        .input(prefix)
+                        .valid(false)
+                        .explanation(e.getMessage())
+                        .build());
+            }
+        }
         return results;
+    }
+
+    /**
+     * Returns the prefix with its date moved back. The date is taken from the evaluated prefix and not from the clock, so the
+     * prefixes of one run belong together even when the date changes during the run.
+     */
+    static String getPreviousDayPrefix(final String prefix, final int previousDay) {
+        final Matcher matcher = PREFIX_DATE_PATTERN.matcher(prefix == null ? "" : prefix);
+        if (!matcher.find()) {
+            throw new IllegalArgumentException("the Prefix must contain a date in the format yyyyMMdd");
+        }
+        final LocalDate date;
+        try {
+            date = LocalDate.parse(matcher.group(), DateTimeFormatter.BASIC_ISO_DATE);
+        } catch (final DateTimeException e) {
+            throw new IllegalArgumentException("'%s' in the Prefix is not a date in the format yyyyMMdd".formatted(matcher.group()), e);
+        }
+        final int start = matcher.start();
+        final int end = matcher.end();
+        if (matcher.find()) {
+            throw new IllegalArgumentException("the Prefix must contain only one date in the format yyyyMMdd");
+        }
+        return prefix.substring(0, start) + date.minusDays(previousDay).format(DateTimeFormatter.BASIC_ISO_DATE) + prefix.substring(end);
+    }
+
+    private static String getPrefix(final ProcessContext context) {
+        return context.getProperty(PREFIX).evaluateAttributeExpressions().getValue();
     }
 
     private static boolean isEntryPerObjectStorage(final ProcessContext context) {
@@ -843,14 +918,52 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
         }
     }
 
-    private void listByTrackingEntities(ProcessContext context, ProcessSession session) {
-        if (isEntryPerObjectStorage(context)) {
-            listByTrackingEntitiesPerObject(context, session);
+    /**
+     * Lists the prefix and then the prefix of one previous day, if configured. Each prefix is committed on its own, so a failure
+     * while listing a previous day does not affect the objects already listed for the current day.
+     */
+    private void listByTrackingEntities(final ProcessContext context, final ProcessSession session) {
+        final String prefix = getPrefix(context);
+        final int previousDays = context.getProperty(PREVIOUS_DAYS).asInteger();
+        if (!listByTrackingEntities(context, session, prefix) || previousDays == 0) {
             return;
         }
 
+        final StateManager stateManager = context.getStateManager();
+        final int previousDay;
+        try {
+            final String lastPreviousDay = stateManager.getState(Scope.CLUSTER).get(LAST_PREVIOUS_DAY);
+            // Starts again with yesterday after the last day, also when the number of days was reduced
+            previousDay = lastPreviousDay == null || Integer.parseInt(lastPreviousDay) >= previousDays ? 1 : Integer.parseInt(lastPreviousDay) + 1;
+        } catch (final IOException e) {
+            getLogger().error("Failed to read which previous day to list; it will be tried again in the next run", e);
+            context.yield();
+            return;
+        }
+
+        final String previousDayPrefix = getPreviousDayPrefix(prefix, previousDay);
+        getLogger().debug("Listing previous day {} of {} with prefix {}", previousDay, previousDays, previousDayPrefix);
+        if (!listByTrackingEntities(context, session, previousDayPrefix)) {
+            return;
+        }
+
+        try {
+            stateManager.setState(Map.of(LAST_PREVIOUS_DAY, String.valueOf(previousDay)), Scope.CLUSTER);
+        } catch (final IOException e) {
+            getLogger().error("Failed to store that previous day {} was listed; it will be listed again in the next run", previousDay, e);
+        }
+    }
+
+    /**
+     * Returns whether the prefix was listed completely. A failure is either reported by returning false or thrown.
+     */
+    private boolean listByTrackingEntities(final ProcessContext context, final ProcessSession session, final String prefix) {
+        if (isEntryPerObjectStorage(context)) {
+            return listByTrackingEntitiesPerObject(context, session, prefix);
+        }
+
         listedEntityTracker.trackEntities(context, session, justElectedPrimaryNode, Scope.CLUSTER, minTimestampToList -> {
-            final S3BucketLister bucketLister = getS3BucketLister(context, getClient(context));
+            final S3BucketLister bucketLister = getS3BucketLister(context, getClient(context), prefix);
             final long currentTime = System.currentTimeMillis();
             final ListedS3VersionSummaryTracker s3Tracker = (listedEntityTracker instanceof final ListedS3VersionSummaryTracker tracker) ? tracker : null;
             final List<ListableEntityWrapper<ObjectVersion>> listedEntities = new ArrayList<>();
@@ -884,6 +997,7 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
         }, null);
 
         justElectedPrimaryNode = false;
+        return true;
     }
 
     /**
@@ -891,11 +1005,11 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
      * the cache with one request, new or updated objects are written to the listing, and they are stored in the cache only after
      * their batch is committed. A failure before the commit stores nothing, so the objects are listed again on the next run.
      */
-    private void listByTrackingEntitiesPerObject(final ProcessContext context, final ProcessSession session) {
+    private boolean listByTrackingEntitiesPerObject(final ProcessContext context, final ProcessSession session, final String prefix) {
         final DistributedMapCacheClient cache = context.getProperty(TRACKING_STATE_CACHE).asControllerService(DistributedMapCacheClient.class);
         final long trackingWindowMillis = context.getProperty(TRACKING_TIME_WINDOW).evaluateAttributeExpressions().asTimePeriod(TimeUnit.MILLISECONDS);
         final S3Client client = getClient(context);
-        final S3BucketLister bucketLister = getS3BucketLister(context, client);
+        final S3BucketLister bucketLister = getS3BucketLister(context, client, prefix);
         final String region = getRegion(context).id();
         final String bucket = context.getProperty(BUCKET_WITHOUT_DEFAULT_VALUE).evaluateAttributeExpressions().getValue();
         final int batchSize = context.getProperty(BATCH_SIZE).asInteger();
@@ -957,19 +1071,20 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
             // The objects of the uncommitted batch are not in the cache, so the next run lists them again
             session.rollback();
             context.yield();
-            return;
+            return false;
         }
 
         totalListCount += batchEntries.size();
         commitAndStoreListedObjects(session, cache, batchEntries);
 
         final long listMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-        getLogger().info("Successfully listed S3 bucket {} in {} millis", bucket, listMillis);
+        getLogger().info("Successfully listed S3 bucket {} with prefix {} in {} millis", bucket, prefix, listMillis);
 
         if (totalListCount == 0) {
             getLogger().debug("No new objects in S3 bucket {} to list. Yielding.", bucket);
             context.yield();
         }
+        return true;
     }
 
     private void commitAndStoreListedObjects(final ProcessSession session, final DistributedMapCacheClient cache, final Map<String, String> listedEntries) {
@@ -1152,17 +1267,28 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
         // non-current versions) and List Type (1 vs 2, which selects ListObjects vs ListObjectsV2).
         // Reporting backlog from a hard-coded ListObjectsV2 would otherwise under-count work in a
         // versioned bucket because it would ignore non-current versions the processor can still emit.
-        final S3BucketLister bucketLister = getS3BucketLister(context, client);
-        final List<ObjectVersion> matchingObjects = new ArrayList<>();
-        do {
-            final List<ObjectVersion> page = bucketLister.listVersions();
-            for (final ObjectVersion objectVersion : page) {
-                if (includeObjectInListing(objectVersion, currentTime)) {
-                    matchingObjects.add(objectVersion);
-                }
+        final String currentPrefix = getPrefix(context);
+        final List<String> prefixes = new ArrayList<>();
+        prefixes.add(currentPrefix);
+        if (BY_ENTITIES.getValue().equals(context.getProperty(LISTING_STRATEGY).getValue())) {
+            for (int previousDay = 1; previousDay <= context.getProperty(PREVIOUS_DAYS).asInteger(); previousDay++) {
+                prefixes.add(getPreviousDayPrefix(currentPrefix, previousDay));
             }
-            bucketLister.setNextMarker();
-        } while (bucketLister.isTruncated());
+        }
+
+        final List<ObjectVersion> matchingObjects = new ArrayList<>();
+        for (final String prefix : prefixes) {
+            final S3BucketLister bucketLister = getS3BucketLister(context, client, prefix);
+            do {
+                final List<ObjectVersion> page = bucketLister.listVersions();
+                for (final ObjectVersion objectVersion : page) {
+                    if (includeObjectInListing(objectVersion, currentTime)) {
+                        matchingObjects.add(objectVersion);
+                    }
+                }
+                bucketLister.setNextMarker();
+            } while (bucketLister.isTruncated());
+        }
 
         return matchingObjects;
     }
@@ -1328,13 +1454,15 @@ public class ListS3 extends AbstractS3Processor implements VerifiableProcessor, 
     }
 
     private S3BucketLister getS3BucketLister(ProcessContext context, S3Client client) {
+        return getS3BucketLister(context, client, getPrefix(context));
+    }
+
+    private S3BucketLister getS3BucketLister(final ProcessContext context, final S3Client client, final String prefix) {
         final boolean requesterPays = context.getProperty(REQUESTER_PAYS).asBoolean();
         final boolean useVersions = context.getProperty(USE_VERSIONS).asBoolean();
 
         final String bucket = context.getProperty(BUCKET_WITHOUT_DEFAULT_VALUE).evaluateAttributeExpressions().getValue();
         final String delimiter = context.getProperty(DELIMITER).getValue();
-        final String prefix = context.getProperty(PREFIX).evaluateAttributeExpressions().getValue();
-
         final int listType = context.getProperty(LIST_TYPE).asInteger();
 
         final S3BucketLister bucketLister = useVersions

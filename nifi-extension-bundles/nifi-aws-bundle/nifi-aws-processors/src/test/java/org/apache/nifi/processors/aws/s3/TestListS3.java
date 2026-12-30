@@ -49,6 +49,8 @@ import org.apache.nifi.util.TestRunner;
 import org.apache.nifi.util.TestRunners;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import software.amazon.awssdk.regions.Region;
@@ -1415,6 +1417,151 @@ public class TestListS3 {
 
         runner.setProperty(ListS3.INITIAL_LISTING_TARGET, ListedEntityTracker.INITIAL_LISTING_TARGET_ALL);
         runner.assertNotValid();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testPreviousDaysListsPrefixAndOnePreviousDayPerRun(final boolean entryPerObject) throws Exception {
+        final Map<String, List<S3Object>> bucket = enablePreviousDays(entryPerObject, 3);
+        final Instant lastModified = Instant.now().minus(1, ChronoUnit.MINUTES);
+        for (final String day : List.of("20261229", "20261228", "20261227", "20261226", "20261225")) {
+            bucket.put("logs/" + day + "/", List.of(sizedObject("logs/" + day + "/a", lastModified, 10L)));
+        }
+
+        runner.run(4, true, true);
+
+        // 20261225 is older than the three previous days, and no object is listed twice
+        assertEquals(List.of("logs/20261229/a", "logs/20261228/a", "logs/20261227/a", "logs/20261226/a"), getListedKeys());
+        assertEquals(List.of("logs/20261229/", "logs/20261228/", "logs/20261229/", "logs/20261227/",
+                "logs/20261229/", "logs/20261226/", "logs/20261229/", "logs/20261228/"), getRequestedPrefixes(8));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testPreviousDaysDoesNotListObjectsAgainWhenDateChanges(final boolean entryPerObject) throws Exception {
+        final Map<String, List<S3Object>> bucket = enablePreviousDays(entryPerObject, 1);
+        // The date of an Expression Language prefix changes without a property modification, which would reset the tracking
+        runner.setProperty(ListS3.PREFIX, "logs/${test.day}/");
+        runner.setEnvironmentVariableValue("test.day", "20261228");
+        final Instant lastModified = Instant.now().minus(1, ChronoUnit.MINUTES);
+        final S3Object beforeMidnight = sizedObject("logs/20261228/before", lastModified, 10L);
+        bucket.put("logs/20261228/", List.of(beforeMidnight));
+        runner.run(1, false, true);
+        assertEquals(List.of("logs/20261228/before"), getListedKeys());
+        runner.clearTransferState();
+
+        runner.setEnvironmentVariableValue("test.day", "20261229");
+        bucket.put("logs/20261228/", List.of(beforeMidnight, sizedObject("logs/20261228/late", Instant.now(), 10L)));
+        bucket.put("logs/20261229/", List.of(sizedObject("logs/20261229/new", Instant.now(), 10L)));
+        runner.run(1, true, false);
+        assertEquals(List.of("logs/20261229/new", "logs/20261228/late"), getListedKeys());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testPreviousDaysTriesFailedDayAgainAndKeepsCurrentDay(final boolean entryPerObject) throws Exception {
+        final Map<String, List<S3Object>> bucket = enablePreviousDays(entryPerObject, 2);
+        final Instant lastModified = Instant.now().minus(1, ChronoUnit.MINUTES);
+        bucket.put("logs/20261229/", List.of(sizedObject("logs/20261229/a", lastModified, 10L)));
+        bucket.put("logs/20261228/", null);
+
+        // A null value makes the S3 request fail
+        if (entryPerObject) {
+            runner.run(1, false, true);
+        } else {
+            assertThrows(AssertionError.class, () -> runner.run(1, false, true));
+        }
+        assertEquals(List.of("logs/20261229/a"), getListedKeys());
+        mockStateManager.assertStateNotSet(ListS3.LAST_PREVIOUS_DAY, Scope.CLUSTER);
+        runner.clearTransferState();
+
+        bucket.put("logs/20261228/", List.of(sizedObject("logs/20261228/a", lastModified, 10L)));
+        runner.run(1, true, false);
+        assertEquals(List.of("logs/20261228/a"), getListedKeys());
+        mockStateManager.assertStateEquals(ListS3.LAST_PREVIOUS_DAY, "1", Scope.CLUSTER);
+    }
+
+    @Test
+    public void testPreviousDaysContinuesAfterRestartAndStartsAgainWhenPrefixModified() throws Exception {
+        enablePreviousDays(true, 3);
+        runner.run();
+        mockStateManager.assertStateEquals(ListS3.LAST_PREVIOUS_DAY, "1", Scope.CLUSTER);
+        runner.run();
+        mockStateManager.assertStateEquals(ListS3.LAST_PREVIOUS_DAY, "2", Scope.CLUSTER);
+
+        runner.setProperty(ListS3.PREFIX, "other/20261229/");
+        runner.run();
+        mockStateManager.assertStateEquals(ListS3.LAST_PREVIOUS_DAY, "1", Scope.CLUSTER);
+
+        // Fewer days than the stored position: start again with yesterday
+        runner.run(2);
+        mockStateManager.assertStateEquals(ListS3.LAST_PREVIOUS_DAY, "3", Scope.CLUSTER);
+        runner.setProperty(ListS3.PREVIOUS_DAYS, "2");
+        runner.run();
+        mockStateManager.assertStateEquals(ListS3.LAST_PREVIOUS_DAY, "1", Scope.CLUSTER);
+    }
+
+    @Test
+    public void testPreviousDaysBacklogIncludesPreviousDays() throws Exception {
+        final Map<String, List<S3Object>> bucket = enablePreviousDays(true, 2);
+        for (final String day : List.of("20261229", "20261228", "20261227", "20261226")) {
+            bucket.put("logs/" + day + "/", List.of(sizedObject("logs/" + day + "/a", Instant.now(), 10L)));
+        }
+        final Backlog backlog = listS3.getBacklog(runner.getProcessContext()).orElseThrow();
+        assertEquals(3, backlog.getFlowFileCount().orElseThrow());
+    }
+
+    @Test
+    public void testPreviousDaysRequiresOneDateInPrefix() throws Exception {
+        enablePreviousDays(true, 1);
+        runner.assertValid();
+        for (final String prefix : List.of("logs/", "logs/2026-12-29/", "logs/20261329/", "logs/120261229/", "20261228/20261229/")) {
+            runner.setProperty(ListS3.PREFIX, prefix);
+            runner.assertNotValid();
+        }
+        runner.removeProperty(ListS3.PREFIX);
+        runner.assertNotValid();
+
+        runner.setProperty(ListS3.PREFIX, "logs/${now():format('yyyyMMdd')}/");
+        runner.assertValid();
+        runner.setProperty(ListS3.PREFIX, "logs/");
+        runner.setProperty(ListS3.PREVIOUS_DAYS, "0");
+        runner.assertValid();
+    }
+
+    @Test
+    public void testPreviousDayPrefix() {
+        assertEquals("logs/20261228/", ListS3.getPreviousDayPrefix("logs/20261229/", 1));
+        assertEquals("logs/20261231/", ListS3.getPreviousDayPrefix("logs/20270102/", 2));
+        assertEquals("20280228-x", ListS3.getPreviousDayPrefix("20280301-x", 2));
+    }
+
+    /**
+     * Returns the simulated bucket: the objects by prefix, where a null value makes the request fail.
+     */
+    private Map<String, List<S3Object>> enablePreviousDays(final boolean entryPerObject, final int previousDays) throws InitializationException {
+        enablePerObjectEntityTracking();
+        runner.setProperty(ListS3.ENTITY_TRACKING_STATE_STORAGE, entryPerObject ? ListS3.ENTITY_STATE_ENTRY_PER_OBJECT : ListS3.ENTITY_STATE_SINGLE_ENTRY);
+        runner.setProperty(ListS3.PREFIX, "logs/20261229/");
+        runner.setProperty(ListS3.PREVIOUS_DAYS, String.valueOf(previousDays));
+
+        final Map<String, List<S3Object>> bucket = new HashMap<>();
+        when(mockS3Client.listObjects(any(ListObjectsRequest.class))).thenAnswer(invocation -> {
+            final List<S3Object> objects = bucket.getOrDefault(invocation.<ListObjectsRequest>getArgument(0).prefix(), List.of());
+            if (objects == null) {
+                throw new IllegalStateException("Read timed out");
+            }
+            return ListObjectsResponse.builder().contents(objects).isTruncated(false).build();
+        });
+        return bucket;
+    }
+
+    private List<String> getListedKeys() {
+        return runner.getFlowFilesForRelationship(ListS3.REL_SUCCESS).stream().map(flowFile -> flowFile.getAttribute("filename")).toList();
+    }
+
+    private List<String> getRequestedPrefixes(final int expectedCount) {
+        return captureListObjectsRequests(expectedCount).stream().map(ListObjectsRequest::prefix).toList();
     }
 
     private InMemoryCacheClient enablePerObjectEntityTracking() throws InitializationException {
